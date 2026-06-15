@@ -1,44 +1,145 @@
 import { FastMCP } from "fastmcp";
+import ky, { HTTPError, type KyInstance, type Options } from "ky";
+import { createRequire } from "node:module";
+import type { UmamiApiClientOptions } from "@umami/api-client";
 import { z } from "zod";
 
-const API_ENDPOINT = () =>
-  (process.env.UMAMI_API_ENDPOINT ?? "").replace(/\/+$/, "");
-const API_TOKEN = () => process.env.UMAMI_API_TOKEN ?? "";
-const API_KEY = () => process.env.UMAMI_API_KEY ?? "";
+const require = createRequire(import.meta.url);
+const bufferModule = require("node:buffer") as typeof import("node:buffer") & {
+  SlowBuffer?: typeof Buffer;
+};
+// @umami/api-client's next-basics dependency still touches SlowBuffer on import.
+bufferModule.SlowBuffer ??= bufferModule.Buffer;
 
-function headers(): Record<string, string> {
-  const h: Record<string, string> = {};
-  const token = API_TOKEN();
-  const apiKey = API_KEY();
-  if (token) h["Authorization"] = `Bearer ${token}`;
-  if (apiKey) h["x-umami-api-key"] = apiKey;
-  return h;
+const { UmamiApiClient } = await import("@umami/api-client");
+
+type ApiResponse<T = unknown> = {
+  ok: boolean;
+  status: number;
+  data?: T;
+  error?: unknown;
+};
+
+const apiEndpoint = () =>
+  (
+    process.env.UMAMI_API_ENDPOINT ??
+    process.env.UMAMI_API_CLIENT_ENDPOINT ??
+    ""
+  ).replace(/\/+$/, "");
+const apiToken = () =>
+  (process.env.UMAMI_API_TOKEN ?? "").replace(/^Bearer\s+/i, "");
+const apiKey = () => process.env.UMAMI_API_KEY ?? "";
+
+function cleanParams(params?: object): Record<string, string> | undefined {
+  if (!params) return undefined;
+
+  const cleaned = Object.entries(params).flatMap(([key, value]) =>
+    value === undefined || value === "" ? [] : [[key, String(value)]],
+  );
+
+  return cleaned.length ? Object.fromEntries(cleaned) : undefined;
 }
 
-async function apiGet(path: string, params?: Record<string, string | number | undefined>): Promise<unknown> {
-  const url = new URL(`${API_ENDPOINT()}/${path}`);
-  if (params) {
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
+async function responseData(response: Response): Promise<unknown> {
+  const body = await response.text();
+  if (!body) return undefined;
+
+  try {
+    return JSON.parse(body);
+  } catch {
+    return body;
+  }
+}
+
+class KyUmamiApiClient extends UmamiApiClient {
+  #http: KyInstance;
+
+  constructor(options: UmamiApiClientOptions, authToken?: string) {
+    super(options);
+    if (authToken) this.authToken = authToken;
+
+    const kyOptions: Options = {};
+    if (this.apiEndpoint) kyOptions.prefix = this.apiEndpoint;
+    this.#http = ky.create(kyOptions);
+  }
+
+  async request<T>(
+    method: string,
+    url: string,
+    params?: object,
+    data?: object,
+    headers?: object,
+  ): Promise<ApiResponse<T>> {
+    const options: Options = {
+      method,
+      headers: this.getHeaders(headers),
+      searchParams: cleanParams(params),
+    };
+    if (data !== undefined) options.json = data;
+
+    try {
+      const response = await this.#http(url, options);
+      return {
+        ok: true,
+        status: response.status,
+        data: (await responseData(response)) as T,
+      };
+    } catch (error) {
+      if (error instanceof HTTPError) {
+        return {
+          ok: false,
+          status: error.response.status,
+          error: await responseData(error.response),
+        };
+      }
+      return { ok: false, status: 0, error };
     }
   }
-  const resp = await fetch(url.toString(), { headers: headers() });
-  if (!resp.ok) {
-    throw new Error(`GET ${path}: ${resp.status} ${resp.statusText}`);
+
+  get(url: string, params?: object, headers?: object) {
+    return this.request("get", url, params, undefined, headers);
   }
-  return resp.json();
+
+  post(url: string, data?: object, headers?: object) {
+    return this.request("post", url, undefined, data, headers);
+  }
+
+  put(url: string, params?: object, headers?: object) {
+    return this.request("put", url, undefined, params, headers);
+  }
+
+  del(url: string, params?: object, headers?: object) {
+    return this.request("delete", url, params, undefined, headers);
+  }
 }
 
-async function apiPost(path: string, body: unknown): Promise<unknown> {
-  const resp = await fetch(`${API_ENDPOINT()}/${path}`, {
-    method: "POST",
-    headers: { ...headers(), "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!resp.ok) {
-    throw new Error(`POST ${path}: ${resp.status} ${resp.statusText}`);
+function api() {
+  return new KyUmamiApiClient(
+    {
+      userId: process.env.UMAMI_API_CLIENT_USER_ID,
+      secret: process.env.UMAMI_API_CLIENT_SECRET,
+      apiEndpoint: apiEndpoint(),
+      apiKey: apiKey(),
+    },
+    apiToken(),
+  );
+}
+
+function search(query?: string) {
+  return query ? { search: query } : undefined;
+}
+
+async function json(request: Promise<ApiResponse>) {
+  const response = await request;
+  if (!response.ok) {
+    const message =
+      response.error instanceof Error
+        ? response.error.message
+        : JSON.stringify(response.error);
+    throw new Error(`Umami API ${response.status}: ${message}`);
   }
-  return resp.json();
+
+  return JSON.stringify(response.data ?? null);
 }
 
 const server = new FastMCP({
@@ -52,7 +153,7 @@ server.addTool({
   name: "get_me",
   description: "Get current authenticated user info.",
   parameters: z.object({}),
-  execute: async () => JSON.stringify(await apiGet("me")),
+  execute: async () => json(api().getMe()),
 });
 
 server.addTool({
@@ -62,14 +163,14 @@ server.addTool({
     query: z.string().optional().describe("Search query to filter websites."),
   }),
   execute: async (args) =>
-    JSON.stringify(await apiGet("me/websites", { query: args.query })),
+    json(api().getMyWebsites(search(args.query))),
 });
 
 server.addTool({
   name: "get_my_teams",
   description: "Get teams belonging to the authenticated user.",
   parameters: z.object({}),
-  execute: async () => JSON.stringify(await apiGet("me/teams")),
+  execute: async () => json(api().getMyTeams()),
 });
 
 // ── Websites ──
@@ -82,7 +183,7 @@ server.addTool({
     limit: z.number().optional().describe("Maximum number of results."),
   }),
   execute: async (args) =>
-    JSON.stringify(await apiGet("websites", { query: args.query, limit: args.limit })),
+    json(api().getWebsites({ search: args.query, pageSize: args.limit })),
 });
 
 server.addTool({
@@ -92,7 +193,7 @@ server.addTool({
     website_id: z.string().describe("UUID of the website."),
   }),
   execute: async (args) =>
-    JSON.stringify(await apiGet(`websites/${args.website_id}`)),
+    json(api().getWebsite(args.website_id)),
 });
 
 server.addTool({
@@ -117,8 +218,8 @@ server.addTool({
   }),
   execute: async (args) => {
     const { website_id, ...params } = args;
-    return JSON.stringify(
-      await apiGet(`websites/${website_id}/stats`, {
+    return json(
+      api().getWebsiteStats(website_id, {
         startAt: params.start_at,
         endAt: params.end_at,
         url: params.url,
@@ -167,8 +268,8 @@ server.addTool({
   }),
   execute: async (args) => {
     const { website_id, ...params } = args;
-    return JSON.stringify(
-      await apiGet(`websites/${website_id}/metrics`, {
+    return json(
+      api().getWebsiteMetrics(website_id, {
         type: params.type,
         startAt: params.start_at,
         endAt: params.end_at,
@@ -212,8 +313,8 @@ server.addTool({
   }),
   execute: async (args) => {
     const { website_id, ...params } = args;
-    return JSON.stringify(
-      await apiGet(`websites/${website_id}/pageviews`, {
+    return json(
+      api().getWebsitePageviews(website_id, {
         startAt: params.start_at,
         endAt: params.end_at,
         unit: params.unit,
@@ -240,7 +341,7 @@ server.addTool({
     website_id: z.string().describe("UUID of the website."),
   }),
   execute: async (args) =>
-    JSON.stringify(await apiGet(`websites/${args.website_id}/active`)),
+    json(api().getWebsiteActive(args.website_id)),
 });
 
 server.addTool({
@@ -253,10 +354,10 @@ server.addTool({
     query: z.string().optional().describe("Search query to filter events."),
   }),
   execute: async (args) =>
-    JSON.stringify(
-      await apiGet(`websites/${args.website_id}/events`, {
-        startAt: args.start_at,
-        endAt: args.end_at,
+    json(
+      api().getWebsiteEvents(args.website_id, {
+        startAt: String(args.start_at),
+        endAt: String(args.end_at),
         query: args.query,
       }),
     ),
@@ -271,10 +372,10 @@ server.addTool({
     end_at: z.number().describe("End timestamp in ms since epoch."),
   }),
   execute: async (args) =>
-    JSON.stringify(
-      await apiGet(`websites/${args.website_id}/sessions`, {
-        startAt: args.start_at,
-        endAt: args.end_at,
+    json(
+      api().getWebsiteSessions(args.website_id, {
+        startAt: String(args.start_at),
+        endAt: String(args.end_at),
       }),
     ),
 });
@@ -301,10 +402,10 @@ server.addTool({
   }),
   execute: async (args) => {
     const { website_id, ...params } = args;
-    return JSON.stringify(
-      await apiGet(`websites/${website_id}/sessions/stats`, {
-        startAt: params.start_at,
-        endAt: params.end_at,
+    return json(
+      api().getWebsiteSessionStats(website_id, {
+        startAt: String(params.start_at),
+        endAt: String(params.end_at),
         url: params.url,
         referrer: params.referrer,
         title: params.title,
@@ -332,9 +433,7 @@ server.addTool({
     start_at: z.number().describe("Start timestamp in ms since epoch."),
   }),
   execute: async (args) =>
-    JSON.stringify(
-      await apiGet(`realtime/${args.website_id}`, { startAt: args.start_at }),
-    ),
+    json(api().getRealtime(args.website_id, { startAt: args.start_at })),
 });
 
 // ── Event Data ──
@@ -348,8 +447,8 @@ server.addTool({
     end_at: z.number().describe("End timestamp in ms since epoch."),
   }),
   execute: async (args) =>
-    JSON.stringify(
-      await apiGet(`websites/${args.website_id}/event-data/fields`, {
+    json(
+      api().getEventDataFields(args.website_id, {
         startAt: args.start_at,
         endAt: args.end_at,
       }),
@@ -366,8 +465,8 @@ server.addTool({
     event: z.string().optional().describe("Filter by event name."),
   }),
   execute: async (args) =>
-    JSON.stringify(
-      await apiGet(`websites/${args.website_id}/event-data/events`, {
+    json(
+      api().getEventDataEvents(args.website_id, {
         startAt: args.start_at,
         endAt: args.end_at,
         event: args.event,
@@ -381,7 +480,7 @@ server.addTool({
   name: "get_reports",
   description: "List all reports.",
   parameters: z.object({}),
-  execute: async () => JSON.stringify(await apiGet("reports")),
+  execute: async () => json(api().getReports()),
 });
 
 server.addTool({
@@ -391,7 +490,7 @@ server.addTool({
     report_id: z.string().describe("UUID of the report."),
   }),
   execute: async (args) =>
-    JSON.stringify(await apiGet(`reports/${args.report_id}`)),
+    json(api().getReport(args.report_id)),
 });
 
 server.addTool({
@@ -405,8 +504,8 @@ server.addTool({
     end_date: z.string().describe('End date ISO format, e.g. "2025-01-31".'),
   }),
   execute: async (args) =>
-    JSON.stringify(
-      await apiPost("reports/funnel", {
+    json(
+      api().runFunnelReport({
         websiteId: args.website_id,
         urls: args.urls,
         window: args.window,
@@ -455,7 +554,11 @@ server.addTool({
     };
     if (args.filters) body.filters = args.filters;
     if (args.groups) body.groups = args.groups;
-    return JSON.stringify(await apiPost("reports/insights", body));
+    return json(
+      api().runInsightsReport(
+        body as Parameters<KyUmamiApiClient["runInsightsReport"]>[0],
+      ),
+    );
   },
 });
 
@@ -469,8 +572,8 @@ server.addTool({
     timezone: z.string().default("UTC").describe("Timezone identifier."),
   }),
   execute: async (args) =>
-    JSON.stringify(
-      await apiPost("reports/retention", {
+    json(
+      api().runRetentionReport({
         websiteId: args.website_id,
         dateRange: {
           startDate: args.start_date,
@@ -490,7 +593,7 @@ server.addTool({
     query: z.string().optional().describe("Search query to filter users."),
   }),
   execute: async (args) =>
-    JSON.stringify(await apiGet("users", { query: args.query })),
+    json(api().getUsers(search(args.query) ?? {})),
 });
 
 server.addTool({
@@ -500,7 +603,7 @@ server.addTool({
     query: z.string().optional().describe("Search query to filter teams."),
   }),
   execute: async (args) =>
-    JSON.stringify(await apiGet("teams", { query: args.query })),
+    json(api().getTeams(search(args.query))),
 });
 
 server.start({
