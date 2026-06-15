@@ -17,7 +17,9 @@
   "license": "ISC",
   "packageManager": "pnpm@10.26.2",
   "dependencies": {
+    "@umami/api-client": "^0.80.0",
     "fastmcp": "^4.2.0",
+    "ky": "^2.0.2",
     "zod": "^4.4.3"
   },
   "devDependencies": {
